@@ -34,6 +34,8 @@ final class RootStatus {
         "[ -x /data/adb/apd ] && echo APDPATH=/data/adb/apd",
         "echo \"ZYGISK=$(magisk --sqlite \"select value from settings where key='zygisk'\" 2>/dev/null)\"",
         "for z in zygisksu rezygisk; do if [ -d \"$S/$z\" ]; then if [ -f \"$S/$z/disable\" ] || [ -f \"$S/$z/remove\" ]; then echo ZYGDISABLED=$z; else echo ZYGMOD=$z; fi; fi; done",
+        "if [ -d /data/adb/krizygisk ] && grep -rqs 'active=1' /data/adb/krizygisk 2>/dev/null && [ ! -f \"$S/krizygisk/disable\" ] && [ ! -f \"$S/krizygisk/remove\" ]; then echo ZYGP=krizygisk; fi",
+        "for m in $S/*/; do n=$(basename \"$m\"); if [ -d \"$m/zygisk\" ] && [ ! -f \"$m/disable\" ] && [ ! -f \"$m/remove\" ]; then echo ZYGENV=$n; fi; done",
         RootModuleState.PROBE);
 
     boolean rooted;
@@ -57,6 +59,8 @@ final class RootStatus {
     String gameVersionName = "";
     boolean gameVersionMatch;
     boolean gameCertTrusted;
+    boolean gameViaRoot;                 // PM hid the package (OEM visibility quirk); root confirmed it instead
+    String gameDetectNote = "";          // raw outcome of the root fallback, logged so failures are diagnosable
 
     String rawProbe = "";                 // surfaced in the on-screen log for transparency
 
@@ -81,6 +85,37 @@ final class RootStatus {
         status.rebootNeeded = status.module.rebootNeeded;
         status.moduleLabel = status.module.label;
         status.readGame(context);
+        return status;
+    }
+
+    /**
+     * Preview builds only (InstallerConfig.PREVIEW): a synthetic "everything healthy" snapshot --
+     * Magisk 27+, zygisksu active, the PGRazor module live -- so the installer UI can be
+     * exercised on an unrooted device. Mirrors what detect() would parse on a rooted phone.
+     */
+    static RootStatus preview() {
+        RootStatus status = new RootStatus();
+        Map<String, String> probe = new HashMap<>();
+        probe.put("ZYGMOD", "zygisksu");
+        probe.put("MODVER", InstallerConfig.PGRAZOR_VERSION);
+        probe.put("MODTOGGLE", "1");
+        status.rooted = true;
+        status.manager = Manager.MAGISK;
+        status.managerBinary = "magisk";
+        status.magiskVersion = 27000;
+        status.managerSupported = true;
+        status.managerLabel = "Magisk (27000)";
+        status.resolveZygisk(probe);
+        status.module = RootModuleState.parse(probe, true);
+        status.toggleSupported = status.module.toggleSupported;
+        status.injectionOff = status.module.injectionOff;
+        status.rebootNeeded = status.module.rebootNeeded;
+        status.moduleLabel = status.module.label;
+        status.gameInstalled = true;
+        status.gameVersionCode = InstallerConfig.GAME_VERSION_CODE;
+        status.gameVersionName = InstallerConfig.GAME_VERSION_NAME;
+        status.gameVersionMatch = true;
+        status.gameCertTrusted = true;
         return status;
     }
 
@@ -114,9 +149,17 @@ final class RootStatus {
     private void resolveZygisk(Map<String, String> values) {
         String module = values.get("ZYGMOD");
         String magiskSetting = values.get("ZYGISK");
+        String provider = values.get("ZYGP");
+        String zygEnv = values.get("ZYGENV");
         if (module != null) {
             zygiskActive = true;
             zygiskLabel = "Configured (" + module + ")";
+        } else if (provider != null) {
+            zygiskActive = true;
+            zygiskLabel = "Active (" + provider + ")";
+        } else if (zygEnv != null) {
+            zygiskActive = true;
+            zygiskLabel = "Provider loaded (" + zygEnv + ")";
         } else if (magiskSetting != null && magiskSetting.contains("value=1")) {
             zygiskActive = true;
             zygiskLabel = "Enabled";
@@ -142,6 +185,23 @@ final class RootStatus {
             gameCertTrusted = certificateTrusted(info);
         } catch (PackageManager.NameNotFoundException absent) {
             gameInstalled = false;
+            // Some OEM builds (ColorOS 17 seen in the wild) hide installed packages from
+            // third-party apps even with <queries>. Root is the source of truth for
+            // injection anyway: check the data dirs and root pm path, and record exactly
+            // what each check returned so a failure is diagnosable from the log alone.
+            RootShell.Result dirs = RootShell.run(
+                "if [ -d /data/data/" + InstallerConfig.GAME_PACKAGE + " ] || [ -d /data/user/0/"
+                    + InstallerConfig.GAME_PACKAGE + " ]; then echo GAME_DIR_PRESENT; fi", 10000);
+            RootShell.Result paths = RootShell.run("pm path " + InstallerConfig.GAME_PACKAGE, 10000);
+            String pmPath = paths.output == null ? "" : paths.output.trim();
+            gameDetectNote = "PackageManager hid the package. Root fallback -> dirs: started=" + dirs.started
+                + " timedOut=" + dirs.timedOut + " code=" + dirs.code + " marker="
+                + dirs.output.contains("GAME_DIR_PRESENT") + "; pm path: "
+                + (pmPath.isEmpty() ? "(empty, started=" + paths.started + " code=" + paths.code + ")"
+                    : pmPath.substring(0, Math.min(pmPath.length(), 120)));
+            gameViaRoot = (dirs.started && !dirs.timedOut && dirs.output.contains("GAME_DIR_PRESENT"))
+                || (!pmPath.isEmpty());
+            gameInstalled = gameViaRoot;
         }
     }
 
@@ -163,6 +223,12 @@ final class RootStatus {
 
     /** A PGRazor module is already installed, so Install module is an update. */
     boolean moduleInstalled() { return module != null && module.installed; }
+
+    /** The live module's version string (from module.prop), or null when not installed. */
+    String moduleVersion() { return module != null ? module.version : null; }
+
+    /** True while the root manager has the module switched on (no disable flag). */
+    boolean moduleDisabled() { return module != null && module.disabled; }
 
     boolean moduleActive() { return module != null && module.isActive(); }
 

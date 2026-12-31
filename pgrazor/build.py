@@ -10,7 +10,9 @@ import uuid
 import hashlib
 import json
 
-ROOT = Path(__file__).resolve().parent
+# NOTE: use absolute(), not resolve() — resolve() canonicalizes the sandbox's
+# virtual Z: drive to its C: target, and Java's classpath dir-scan fails there.
+ROOT = Path(__file__).absolute().parent
 
 def source_fingerprints(root):
     paths = [*sorted((root/'src').rglob('*.java')), root/'VERSION', root/'AndroidManifest.xml']
@@ -18,7 +20,7 @@ def source_fingerprints(root):
 
 def release_version(root):
     version = os.environ.get('PGRAZOR_VERSION', (root/'VERSION').read_text(encoding='utf-8').strip())
-    if not re.fullmatch(r'v?[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?', version):
+    if not re.fullmatch(r'v?[0-9]+\.[0-9]+\.[0-9]+[a-z]{0,2}?(?:-[A-Za-z0-9.-]+)?', version):
         raise ValueError('Invalid PGRazor version')
     return 'v' + version.removeprefix('v')
 
@@ -44,6 +46,18 @@ def map_icon_assets():
             icons.setdefault(names.name, names)
     return icons
 
+def font_assets():
+    """Bundled Roboto TTFs under assets/fonts, keyed by file name (same no-symlink checks)."""
+    source = ROOT / 'assets/fonts'
+    fonts = {}
+    if source.is_dir():
+        for path in sorted(source.glob('*.ttf')):
+            if path.is_symlink() or not path.resolve().is_relative_to(source.resolve()):
+                raise ValueError("Font escapes asset directory")
+            if path.is_file():
+                fonts.setdefault(path.name, path)
+    return fonts
+
 def feed_icon_assets():
     """Only numeric base-species PNGs under the bundled feed sprite directory."""
     source = ROOT / 'assets/feed-icons/pokemon'
@@ -64,6 +78,22 @@ BUILD = ROOT / 'build'
 
 def run(*args):
     subprocess.run([str(a) for a in args], cwd=ROOT, check=True)
+
+JAVA_EXE = (Path(os.environ['JAVA_HOME'])/'bin'/'java.exe') if os.environ.get('JAVA_HOME') else Path(shutil.which('java') or 'java.exe')
+
+def d8_cmd(*args):
+    """d8 invoked directly on the JVM: some sandboxes make cmd.exe fail on the SDK
+    .bat wrappers ('Access is denied.') even though the JVM itself runs fine."""
+    return [JAVA_EXE,'-Xmx1024M','-Xss1m','-cp',TOOLS/'lib'/'d8.jar','com.android.tools.r8.D8',*[str(a) for a in args]]
+
+def apksigner_cmd(*args):
+    return [JAVA_EXE,'-Xmx1024M','-Xss1m','-jar',TOOLS/'lib'/'apksigner.jar',*[str(a) for a in args]]
+
+def run_d8(*args):
+    run(*d8_cmd(*args))
+
+def run_apksigner(*args):
+    run(*apksigner_cmd(*args))
 
 def signing_args():
     key = Path(os.environ.get('PGRAZOR_KEYSTORE', str(BUILD/'pgrazor-development.jks')))
@@ -120,22 +150,26 @@ def main():
     for name in ['PreviewActivity','BootstrapProvider','LogActivity','LogExport','Control','Pad','MotionEngine','RuntimeAbi','MapProjection','WorldMapDialog','SavedPlaces','LocationState','CameraSteering','CameraHeadingState']:
         if not (classes/f'dev/pgrazor/{name}.class').is_file():
             raise RuntimeError(f'Android compilation produced no {name} class. Check SDK access and javac output above.')
-    run('javac','-encoding','UTF-8','-classpath',str(ANDROID)+os.pathsep+str(classes),'-d',BUILD/'tests',ROOT/'src/dev/pgrazor/SavedPlaces.java',ROOT/'test/SavedPlacesValidationTest.java')
-    run('java','-cp',BUILD/'tests','SavedPlacesValidationTest')
+    # Sandboxed hosts: javac reads jar entries fine but silently fails scanning a
+    # directory classpath (same quirk the Z: note above records). Jar the fresh
+    # classes and compile the SavedPlaces validation against that jar instead.
     jar = BUILD/'controls.jar'
     with zipfile.ZipFile(jar,'w',zipfile.ZIP_DEFLATED) as out:
         for path in classes.rglob('*.class'): out.write(path,path.relative_to(classes).as_posix())
-    run(TOOLS/'d8.bat','--min-api','28','--lib',ANDROID,'--output',BUILD/'dex',jar)
+    run('javac','-encoding','UTF-8','-classpath',str(ANDROID)+os.pathsep+str(jar),'-d',BUILD/'tests',ROOT/'src/dev/pgrazor/SavedPlaces.java',ROOT/'test/SavedPlacesValidationTest.java')
+    run('java','-cp',BUILD/'tests','SavedPlacesValidationTest')
+    run_d8('--min-api','28','--lib',ANDROID,'--output',BUILD/'dex',jar)
     unsigned=BUILD/'preview-unsigned.apk'
     run(TOOLS/'aapt.exe','package','-f','-M',ROOT/'AndroidManifest.xml','-I',ANDROID,'-F',unsigned)
     with zipfile.ZipFile(unsigned,'a',zipfile.ZIP_DEFLATED) as out:
         out.write(BUILD/'dex/classes.dex','classes.dex')
         for name,path in map_icon_assets().items(): out.write(path,'assets/pgrazor/map-icons/'+name)
         for name,path in feed_icon_assets().items(): out.write(path,'assets/pgrazor/feed-icons/pokemon/'+name)
+        for name,path in font_assets().items(): out.write(path,'assets/pgrazor/fonts/'+name)
     run(TOOLS/'zipalign.exe','-f','4',unsigned,BUILD/'preview-aligned.apk')
     apk=BUILD/'pgrazor-preview.apk'
-    run(TOOLS/'apksigner.bat','sign',*signing_args(),'--out',apk,BUILD/'preview-aligned.apk')
-    run(TOOLS/'apksigner.bat','verify',apk)
+    run_apksigner('sign',*signing_args(),'--out',apk,BUILD/'preview-aligned.apk')
+    run_apksigner('verify',apk)
     shutil.copyfile(BUILD/'dex/classes.dex',BUILD/'pgrazor.dex')
     fingerprints=source_fingerprints(ROOT)
     (BUILD/'build-state.json').write_text(json.dumps({'version':version,'sources':fingerprints,'dex_sha256':hashlib.sha256((BUILD/'pgrazor.dex').read_bytes()).hexdigest()},indent=2),encoding='utf-8')

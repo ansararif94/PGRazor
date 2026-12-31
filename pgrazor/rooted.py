@@ -26,7 +26,7 @@ import build
 import nonroot
 import runtime_assets
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).absolute().parent  # absolute() keeps the Z: sandbox path; resolve() canonicalizes to C: and breaks Java classpath scans
 ABIS = ['arm64-v8a', 'x86_64']
 TRIPLES = {'arm64-v8a': 'aarch64-linux-android28', 'x86_64': 'x86_64-linux-android28'}
 MODULE_ID = 'pgrazor'
@@ -164,6 +164,49 @@ def build_loader(abi, output):
     return output
 
 
+LOADER_CACHE = ROOT / 'build' / 'loader-cache'
+
+
+def loader_source_fingerprint():
+    """Content hash of every loader input: loader.cpp plus all vendor/zygisk headers."""
+    import hashlib
+    h = hashlib.sha256()
+    h.update((ROOT / 'zygisk/loader.cpp').read_bytes())
+    for path in sorted((ROOT / 'vendor/zygisk').rglob('*')):
+        if path.is_file():
+            h.update(path.relative_to(ROOT).as_posix().encode('utf-8'))
+            h.update(path.read_bytes())
+    return h.hexdigest()
+
+
+def build_loader_cached(abi, output):
+    """Reuse the receipt-verified cached loader when its inputs are unchanged.
+
+    A Java-only fix otherwise forces an NDK rebuild for a loader.cpp that has
+    not changed. Reuse requires the recorded input fingerprint and output hash
+    to both match, so a stale or tampered binary can never be reused silently.
+    """
+    receipt_path = LOADER_CACHE / abi / 'receipt.json'
+    cached = LOADER_CACHE / abi / 'loader.so'
+    try:
+        receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
+        if (receipt.get('inputs_sha256') == loader_source_fingerprint()
+                and receipt.get('so_sha256') == runtime_assets.sha256(cached)):
+            output.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(cached, output)
+            print('loader: reusing verified', abi, 'binary (inputs unchanged)')
+            return output
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    build_loader(abi, output)
+    cached.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(output, cached)
+    receipt_path.write_text(json.dumps(
+        {'inputs_sha256': loader_source_fingerprint(), 'so_sha256': runtime_assets.sha256(cached),
+         'source': 'zygisk/loader.cpp + vendor/zygisk'}, indent=2) + '\n', encoding='utf-8')
+    return output
+
+
 def location_callers(locations_tsv):
     """Game methods that call the four Location getters (rewriter inventory), one descriptor per line."""
     rows = [line.split('\t') for line in locations_tsv.read_text(encoding='utf-8').splitlines()]
@@ -197,6 +240,7 @@ def payload_assets(download=False):
     for name, source in zip(names, sources): assets['pgrazor/art-notices/' + name] = Path(source)
     for name, path in build.map_icon_assets().items(): assets['pgrazor/map-icons/' + name] = Path(path)
     for name, path in build.feed_icon_assets().items(): assets['pgrazor/feed-icons/pokemon/' + name] = Path(path)
+    for name, path in build.font_assets().items(): assets['pgrazor/fonts/' + name] = Path(path)
     return assets
 
 
@@ -221,7 +265,7 @@ def package(source, download=False, installer=True):
     if package_name != 'com.nianticlabs.pokemongo': raise ValueError('Expected the Pokémon GO package')
     if native_abis != {'arm64-v8a'}: raise ValueError('Expected an ARM64 game APK set; found ' + repr(native_abis))
     for path, _ in rows:
-        verified = nonroot.command(build.TOOLS / 'apksigner.bat', 'verify', '--print-certs', path, capture=True)
+        verified = nonroot.command(*build.apksigner_cmd('verify', '--print-certs', path), capture=True)
         digests = sorted(d.lower() for d in re.findall(r'Signer #\d+ certificate SHA-256 digest: ([0-9a-fA-F]+)', verified.stdout))
         nonroot.require_clean_game_certificate(digests)
     with zipfile.ZipFile(base) as archive:
@@ -252,7 +296,7 @@ def package(source, download=False, installer=True):
         'pgrazor/payload.zip': payload,
     }
     module.update(capability_module_entries())
-    for abi in ABIS: module[f'zygisk/{abi}.so'] = build_loader(abi, folder / f'loader-{abi}.so')
+    for abi in ABIS: module[f'zygisk/{abi}.so'] = build_loader_cached(abi, folder / f'loader-{abi}.so')
     module_zip = write_zip(folder / f'PGRazor-Root-module-{version}.zip', module)
 
     report = {'version': version, 'target': target, 'module': str(module_zip), 'module_sha256': runtime_assets.sha256(module_zip),
