@@ -49,17 +49,23 @@ public final class RootedRuntime {
 
     public static void start(byte[] payload, String dataDir, Consumer<ClassLoader> loader) throws Exception {
         gameLoader = loader;
-        traceFile = new File(new File(new File(dataDir, "code_cache"), "pgrazor-root"), "trace.log");
-        traceFile.getParentFile().mkdirs();
-        trace("start enter; gameLoader=" + (gameLoader != null ? "published" : "null"));        if (System.getProperty("pgrazor.art.loaded") != null) {
+        // The ptrace injector sets this property before calling in; the Zygisk loader does not.
+        // The non-fatal hook decline and the startup watchdog apply to the external path only,
+        // so Zygisk users keep the original strict behaviour.
+        boolean external = System.getProperty("pgrazor.external") != null;
+        File directory = new File(new File(dataDir, "code_cache"), "pgrazor-root");
+        if (!directory.isDirectory() && !directory.mkdirs()) throw new IOException("Cannot create " + directory);
+        // entry.log/trace.log are debug aids; they stay off unless a "debug" marker file exists.
+        if (new File(directory, "debug").isFile()) traceFile = new File(directory, "trace.log");
+        trace("start enter; external=" + external);
+        if (System.getProperty("pgrazor.art.loaded") != null) {
             // A previous injection already loaded libpgrazor-art.so under an earlier loader. A
             // second System.load of the same file from a fresh loader throws UnsatisfiedLinkError;
             // the runtime the first call armed (onCreate hook or watchdog) owns startup, so exit.
             Log.i(TAG, "ART runtime already loaded in this process; first runtime owns startup");
-        trace("exit: art already loaded in process");            return;
+            trace("exit: art already loaded in process");
+            return;
         }
-        File directory = new File(new File(dataDir, "code_cache"), "pgrazor-root");
-        if (!directory.isDirectory() && !directory.mkdirs()) throw new IOException("Cannot create " + directory);
         File archive = new File(directory, "payload.zip");
         writeIfChanged(archive, payload);
         PgAssets.usePayload(archive, directory);
@@ -68,27 +74,37 @@ public final class RootedRuntime {
         System.load(art.getAbsolutePath());
         NativeJavaHooks.loaded = true;
         System.setProperty("pgrazor.art.loaded", "1");
-        trace("art loaded; ready=" + NativeJavaHooks.ready());        if (!NativeJavaHooks.ready()) throw new IllegalStateException("ART hooks unavailable on " + abi);
+        trace("art loaded; ready=" + NativeJavaHooks.ready());
+        if (!NativeJavaHooks.ready()) throw new IllegalStateException("ART hooks unavailable on " + abi);
         AppCreate hook = new AppCreate();
         Method target = Instrumentation.class.getDeclaredMethod("callApplicationOnCreate", Application.class);
-        trace("hooking callApplicationOnCreate");        // Best effort: Niantic pre-hooks this method with its own trampoline and the safety guard
-        // declines to stack on it (0.3.37f). That decline must not block startup - the watchdog
-        // in startIfApplicationAlreadyExists covers it when the hook is unavailable.
-        try {
-            synchronized (hook) {
-                hook.backup = NativeJavaHooks.hook(target, hook, AppCreate.class.getMethod("invoke", Object[].class));
-                if (hook.backup == null) {
-                    Log.w(TAG, "callApplicationOnCreate hook declined; watchdog fallback covers startup");
-                } else {
-                    hook.backup.setAccessible(true);
-                }
-        trace("hook returned; backup=" + (hook.backup != null));
+        trace("hooking callApplicationOnCreate");
+        if (external) {
+            // External path only: Niantic pre-hooks callApplicationOnCreate with its own
+            // trampoline and the safety guard declines to stack on it. That decline must not
+            // block startup here - the watchdog in startIfApplicationAlreadyExists covers it.
+            try {
+                hookOnCreate(hook, target);
+            } catch (Throwable failure) {
+                Log.w(TAG, "callApplicationOnCreate hook unavailable; watchdog covers startup", failure);
+                trace("hook threw: " + failure);
             }
-        } catch (Throwable failure) {
-            Log.w(TAG, "callApplicationOnCreate hook failed; watchdog fallback covers startup", failure);
-                trace("hook threw: " + failure);        }
+        } else {
+            hookOnCreate(hook, target);
+        }
         Log.i(TAG, "runtime ready abi=" + abi + " pid=" + android.os.Process.myPid());
-        trace("runtime ready");        startIfApplicationAlreadyExists();
+        trace("runtime ready");
+        if (external) startIfApplicationAlreadyExists();
+    }
+
+    /** Installs the onCreate hook; throws when the safety guard declines to stack on it. */
+    private static void hookOnCreate(AppCreate hook, Method target) throws Exception {
+        synchronized (hook) {
+            hook.backup = NativeJavaHooks.hook(target, hook, AppCreate.class.getMethod("invoke", Object[].class));
+            if (hook.backup == null) throw new IllegalStateException("Application hook refused");
+            hook.backup.setAccessible(true);
+        }
+        trace("hook installed");
     }
 
     /**
@@ -104,14 +120,17 @@ public final class RootedRuntime {
             Application app = (Application) current.invoke(null);
             if (app != null) {
                 Log.i(TAG, "Application already running (pid " + android.os.Process.myPid() + "); starting PGRazor directly");
-            trace("app exists; posting startPgrazor");                new Handler(Looper.getMainLooper()).post(() -> startPgrazor(app));
+                trace("app exists; posting startPgrazor");
+                new Handler(Looper.getMainLooper()).post(() -> startPgrazor(app));
                 return;
             }
             Log.i(TAG, "Application not created yet; arming watchdog in case the onCreate hook is unavailable");
-            trace("no app yet; watchdog armed");            awaitApplication(threadClass, current);
+            trace("no app yet; watchdog armed");
+            awaitApplication(threadClass, current);
         } catch (Throwable failure) {
             Log.w(TAG, "Cannot check Application state; relying on the onCreate hook", failure);
-            trace("app state check threw: " + failure);        }
+            trace("app state check threw: " + failure);
+        }
     }
 
     /**
@@ -129,7 +148,8 @@ public final class RootedRuntime {
                     Looper main = Looper.getMainLooper();
                     if (app != null && main != null) {
                         Log.i(TAG, "Watchdog saw Application after " + attempt + " polls; starting PGRazor directly");
-                trace("watchdog fired at attempt " + attempt);                        new Handler(main).post(() -> startPgrazor(app));
+                        trace("watchdog fired at attempt " + attempt);
+                        new Handler(main).post(() -> startPgrazor(app));
                         return;
                     }
                 } catch (Throwable ignored) {
@@ -138,7 +158,8 @@ public final class RootedRuntime {
                 try { Thread.sleep(50); } catch (InterruptedException e) { return; }
             }
             Log.w(TAG, "Watchdog timed out after 60s; PGRazor stays off unless the onCreate hook fires");
-            trace("watchdog timed out");        }, "pgrazor-start-watchdog");
+            trace("watchdog timed out");
+        }, "pgrazor-start-watchdog");
         watchdog.start();
     }
 
@@ -152,39 +173,47 @@ public final class RootedRuntime {
     /** Runs before the game's Application.onCreate on the main thread. Never throws into the game. */
     private static void startPgrazor(Application app) {
         if (!STARTED.compareAndSet(false, true)) return;
-        trace("startPgrazor enter");        try {
+        trace("startPgrazor enter");
+        try {
             gameLoader.accept(app.getClassLoader());
-        trace("gameLoader published to hooks");            JSONObject target = new JSONObject(readText(app, "pgrazor/rooted/target.json"));
-        trace("target.json loaded");            PackageInfo installedPackage = app.getPackageManager().getPackageInfo(app.getPackageName(), PackageManager.GET_SIGNING_CERTIFICATES);
+            trace("gameLoader published to hooks");
+            JSONObject target = new JSONObject(readText(app, "pgrazor/rooted/target.json"));
+            trace("target.json loaded");
+            PackageInfo installedPackage = app.getPackageManager().getPackageInfo(app.getPackageName(), PackageManager.GET_SIGNING_CERTIFICATES);
             if (!app.getPackageName().equals(target.getString("package")) || !trustedCertificate(installedPackage, target.getString("certificateSha256"))) {
-                                trace("signature rejected");
-Log.e(TAG, "PGRazor Root requires the official game signature; PGRazor stays off");
+                trace("signature rejected");
+                Log.e(TAG, "PGRazor Root requires the official game signature; PGRazor stays off");
                 return;
             }
             long supported = target.getLong("versionCode");
             long installed = installedPackage.getLongVersionCode();
-                        trace("version check installed=" + installed + " supported=" + supported);
-if (installed != supported) {
+            trace("version check installed=" + installed + " supported=" + supported);
+            if (installed != supported) {
                 String message = "PGRazor Root supports Pokémon GO " + target.optString("versionName") + ". This game version isn't supported yet, so PGRazor is off.";
                 Log.w(TAG, message + " installed=" + installed);
                 new Handler(Looper.getMainLooper()).postDelayed(() -> Toast.makeText(app, message, Toast.LENGTH_LONG).show(), 4000);
                 return;
             }
-                        trace("installing bridge hooks");
-if (!RootedHooks.install(app, app.getClassLoader())) {
+            trace("installing bridge hooks");
+            if (!RootedHooks.install(app, app.getClassLoader())) {
                 Log.e(TAG, "bridge hooks incomplete; PGRazor stays off");
-                trace("bridge hooks incomplete");                return;
+                trace("bridge hooks incomplete");
+                return;
             }
             if (!BootstrapProvider.start(app)) Log.e(TAG, "PGRazor startup declined");
             else {
                 Log.i(TAG, "PGRazor started for " + target.optString("versionName"));
-                // This path runs after the game's main activity is usually already resumed, so the
-                // lifecycle callbacks alone would miss the first one and the HUD would never show.
+                // The external path usually lands after the game's main activity is already
+                // resumed, so the lifecycle callbacks alone would miss the first one and the
+                // HUD would never show. On the Zygisk path this is a harmless no-op: nothing
+                // is resumed yet when the onCreate hook fires.
                 Control.replayMissedResume();
             }
-        trace("bootstrap start returned");        } catch (Throwable failure) {
+            trace("bootstrap start returned");
+        } catch (Throwable failure) {
             Log.e(TAG, "PGRazor startup failed; game continues unmodified", failure);
-            trace("startPgrazor threw: " + failure);        }
+            trace("startPgrazor threw: " + failure);
+        }
     }
 
     private static boolean trustedCertificate(PackageInfo info, String expected) throws Exception {

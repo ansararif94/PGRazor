@@ -28,13 +28,18 @@ public final class RootedEntry {
      */
     public static void startExternal(byte[] dex, byte[] payload, String dataDir, ClassLoader gameLoader)
             throws Exception {
+        // Marks the ptrace path: RootedRuntime relaxes the onCreate-hook failure and arms the
+        // startup watchdog for this path only (the Zygisk loader calls start() without it).
+        System.setProperty("pgrazor.external", "1");
         startInternal(dex, payload, dataDir, gameLoader);
     }
 
     private static void startInternal(byte[] dex, byte[] payload, String dataDir, ClassLoader gameLoader)
             throws Exception {
-        File traceFile = new File(new File(new File(dataDir, "code_cache"), "pgrazor-root"), "entry.log");
-        traceFile.getParentFile().mkdirs();
+        File directory = new File(new File(dataDir, "code_cache"), "pgrazor-root");
+        directory.mkdirs();
+        // entry.log is a debug aid: only written when a "debug" marker file exists.
+        File traceFile = new File(directory, "debug").isFile() ? new File(directory, "entry.log") : null;
         trace(traceFile, "startInternal enter; gameLoader=" + gameLoader);
         GameDelegate parent = new GameDelegate();
         if (gameLoader != null) parent.accept(gameLoader);
@@ -53,6 +58,7 @@ public final class RootedEntry {
     }
 
     private static void trace(File file, String message) {
+        if (file == null) return;
         try (FileOutputStream out = new FileOutputStream(file, true)) {
             out.write((System.currentTimeMillis() + " " + message + "\n").getBytes("UTF-8"));
         } catch (Throwable ignored) {}
