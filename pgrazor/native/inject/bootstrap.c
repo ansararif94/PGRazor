@@ -25,10 +25,10 @@
 static PgrazorInjectConfig g_config;
 static PgrazorInjectReport g_report;
 /* The config's path strings live in the injector's scratch mmap, which it munmaps the moment
-   the remote bootstrap call returns -- long before this detached thread reads them. (This is
-   why fix4/fix5 saw "staged files unreadable": fopen() on the freed strings failed, and fix6
-   crashed in vsnprintf once the game's allocator reused the region.) Copy them into our own
-   .bss synchronously in the entry point, while the scratch is still mapped. */
+   the remote bootstrap call returns -- long before this detached thread reads them. Reading the
+   freed strings later showed up as "staged files unreadable" (fopen() on freed memory fails),
+   and later as a crash in vsnprintf once the game's allocator reused the region. Copy them
+   into our own .bss synchronously in the entry point, while the scratch is still mapped. */
 static char g_dex_path[512];
 static char g_payload_path[512];
 static char g_data_dir[512];

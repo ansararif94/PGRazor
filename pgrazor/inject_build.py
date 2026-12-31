@@ -21,7 +21,7 @@ SOURCES = ('pgrazor-inject.c', 'remote.c', 'remote.h', 'bootstrap.c', 'pgrazor-i
 def ndk_home():
     import native_build
     ndk, _version = native_build.resolve_ndk(ROOT)
-    return Path(ndk).absolute()
+    return Path(ndk).resolve()
 
 
 def compiler(abi):

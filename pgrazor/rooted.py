@@ -26,7 +26,7 @@ import build
 import nonroot
 import runtime_assets
 
-ROOT = Path(__file__).absolute().parent  # absolute() keeps the Z: sandbox path; resolve() canonicalizes to C: and breaks Java classpath scans
+ROOT = Path(__file__).resolve().parent
 ABIS = ['arm64-v8a', 'x86_64']
 TRIPLES = {'arm64-v8a': 'aarch64-linux-android28', 'x86_64': 'x86_64-linux-android28'}
 MODULE_ID = 'pgrazor'
@@ -240,7 +240,6 @@ def payload_assets(download=False):
     for name, source in zip(names, sources): assets['pgrazor/art-notices/' + name] = Path(source)
     for name, path in build.map_icon_assets().items(): assets['pgrazor/map-icons/' + name] = Path(path)
     for name, path in build.feed_icon_assets().items(): assets['pgrazor/feed-icons/pokemon/' + name] = Path(path)
-    for name, path in build.font_assets().items(): assets['pgrazor/fonts/' + name] = Path(path)
     return assets
 
 
@@ -265,7 +264,7 @@ def package(source, download=False, installer=True):
     if package_name != 'com.nianticlabs.pokemongo': raise ValueError('Expected the Pokémon GO package')
     if native_abis != {'arm64-v8a'}: raise ValueError('Expected an ARM64 game APK set; found ' + repr(native_abis))
     for path, _ in rows:
-        verified = nonroot.command(*build.apksigner_cmd('verify', '--print-certs', path), capture=True)
+        verified = nonroot.command(build.TOOLS / 'apksigner.bat', 'verify', '--print-certs', path, capture=True)
         digests = sorted(d.lower() for d in re.findall(r'Signer #\d+ certificate SHA-256 digest: ([0-9a-fA-F]+)', verified.stdout))
         nonroot.require_clean_game_certificate(digests)
     with zipfile.ZipFile(base) as archive:
@@ -329,17 +328,25 @@ def main(argv=None):
     if args.output and args.module_only: parser.error('--output requires the installer')
     if not args.skip_build:
         subprocess.run([sys.executable, '-B', str(ROOT / 'build.py')], check=True)
-    report, _ = package(args.source, download=args.download, installer=not args.module_only)
+    report, folder = package(args.source, download=args.download, installer=not args.module_only)
     if args.output:
         args.output.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(report['installer'], args.output / 'PGRazor-Root.apk')
+        # The release ships the hybrid installer as PGRazor-Root.apk: ptrace injection first,
+        # the Zygisk module as a fallback asset. Same APK rooted_installer.py builds by default,
+        # so the release matches the installer redesign and the receipt records its checksum.
+        from rooted_installer import build_hybrid
+        hybrid = build_hybrid(report, folder)
+        hybrid_sha = runtime_assets.sha256(hybrid)
+        shutil.copyfile(hybrid, args.output / 'PGRazor-Root.apk')
         shutil.copyfile(report['module'], args.output / 'PGRazor-Root-module.zip')
-        public = {key: report[key] for key in ('version', 'target', 'module_sha256', 'installer_sha256', 'abis')}
+        public = {'version': report['version'], 'target': report['target'],
+                  'module_sha256': report['module_sha256'], 'installer_sha256': hybrid_sha,
+                  'abis': report['abis']}
         (args.output / 'root-build-info.json').write_text(json.dumps(public, indent=2) + '\n', encoding='utf-8')
         sums = args.output / 'SHA256SUMS.txt'
         lines = sums.read_text(encoding='utf-8').splitlines() if sums.exists() else []
         lines = [line for line in lines if not line.endswith(('  PGRazor-Root.apk', '  PGRazor-Root-module.zip'))]
-        lines.append(report['installer_sha256'] + '  PGRazor-Root.apk')
+        lines.append(hybrid_sha + '  PGRazor-Root.apk')
         lines.append(report['module_sha256'] + '  PGRazor-Root-module.zip')
         sums.write_text('\n'.join(lines) + '\n', encoding='utf-8')
 

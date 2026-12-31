@@ -90,37 +90,6 @@ final class RootStatus {
         return status;
     }
 
-    /**
-     * Preview builds only (InstallerConfig.PREVIEW): a synthetic "everything healthy" snapshot --
-     * Magisk 27+, zygisksu active, the PGRazor module live -- so the installer UI can be
-     * exercised on an unrooted device. Mirrors what detect() would parse on a rooted phone.
-     */
-    static RootStatus preview() {
-        RootStatus status = new RootStatus();
-        Map<String, String> probe = new HashMap<>();
-        probe.put("ZYGMOD", "zygisksu");
-        probe.put("MODVER", InstallerConfig.PGRAZOR_VERSION);
-        probe.put("MODTOGGLE", "1");
-        status.rooted = true;
-        status.manager = Manager.MAGISK;
-        status.managerBinary = "magisk";
-        status.magiskVersion = 27000;
-        status.managerSupported = true;
-        status.managerLabel = "Magisk (27000)";
-        status.resolveZygisk(probe);
-        status.module = RootModuleState.parse(probe, true);
-        status.toggleSupported = status.module.toggleSupported;
-        status.injectionOff = status.module.injectionOff;
-        status.rebootNeeded = status.module.rebootNeeded;
-        status.moduleLabel = status.module.label;
-        status.gameInstalled = true;
-        status.gameVersionCode = InstallerConfig.GAME_VERSION_CODE;
-        status.gameVersionName = InstallerConfig.GAME_VERSION_NAME;
-        status.gameVersionMatch = true;
-        status.gameCertTrusted = true;
-        return status;
-    }
-
     private void resolveManager(Map<String, String> values) {
         String magisk = values.get("MAGISK");
         if (magisk != null && magisk.matches("\\d+")) {

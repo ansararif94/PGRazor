@@ -26,11 +26,11 @@ import build
 import nonroot
 import runtime_assets
 
-ROOT = Path(__file__).absolute().parent  # absolute() keeps the Z: sandbox path; resolve() canonicalizes to C: and breaks Java classpath scans
+ROOT = Path(__file__).resolve().parent
 INSTALLER_DIR = ROOT / 'root-installer'
 PACKAGE = 'dev.pgrazor.root'
 # Classes that must exist after compilation; a missing one means javac silently skipped sources.
-EXPECTED_CLASSES = ('InstallerActivity', 'RestartActivity', 'RootShell', 'RootStatus', 'InstallerConfig', 'Injector', 'AutoInjectService', 'BootReceiver', 'TintSync')
+EXPECTED_CLASSES = ('InstallerActivity', 'RestartActivity', 'RootShell', 'RootStatus', 'InstallerConfig', 'Injector', 'AutoInjectService', 'BootReceiver')
 # Asset names the NoZygisk APK bundles under assets/pgrazor-inject/ (Injector.java reads these).
 NOZYGISK_ASSETS = ('classes.dex', 'payload.zip', 'pgrazor-inject', 'libpgrazor-bootstrap.so')
 
@@ -41,7 +41,7 @@ def installer_version_code(version):
     Kept local rather than imported from rooted.py so the build helper has no import dependency on
     the packager that calls it; the formula matches rooted.version_code.
     """
-    # An optional trailing lowercase letter (0.3.37a) marks build revisions; it does not
+    # An optional trailing lowercase letter marks build revisions; it does not
     # affect the numeric versionCode, which stays derived from the major.minor.patch triple.
     match = re.fullmatch(r'v?([0-9]+)\.([0-9]+)\.([0-9]+)[a-z]{0,2}?(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?', str(version))
     if not match:
@@ -53,7 +53,7 @@ def installer_version_code(version):
     return code
 
 
-def _config_source(target, version, module_asset, inject_dir=None, preview=False):
+def _config_source(target, version, module_asset, inject_dir=None):
     """Generates InstallerConfig.java: the game target, PGRazor version and the trusted certificate.
 
     The official game certificate digest is reused from nonroot.NIANTIC_CERT_SHA256 so the installer
@@ -72,9 +72,6 @@ def _config_source(target, version, module_asset, inject_dir=None, preview=False
         # Non-null only in the NoZygisk build: flips InstallerActivity into injection-console mode
         # and names the assets/ subfolder Injector.java unpacks. Java sees a plain null otherwise.
         '    static final String INJECT_DIR = ' + (literal(inject_dir) if inject_dir else 'null') + ';\n',
-        # True only for preview_installer.py builds: stubs every root-dependent action and shows
-        # a demo status snapshot, so the installer UI can be eyeballed on an unrooted device.
-        '    static final boolean PREVIEW = ' + ('true' if preview else 'false') + ';\n',
         '    static final String GAME_PACKAGE = ' + literal(target['package']) + ';\n',
         '    static final long GAME_VERSION_CODE = ' + str(int(target['versionCode'])) + 'L;\n',
         '    static final String GAME_VERSION_NAME = ' + literal(target.get('versionName', '')) + ';\n',
@@ -98,7 +95,7 @@ def _manifest(version, inject_dir=None, hybrid=False):
     return text
 
 
-def compile_sources(target, version, folder, module_name, inject_dir=None, preview=False):
+def compile_sources(target, version, folder, module_name, inject_dir=None):
     """Compile all installer entry points; source CI needs no module or signing key."""
     sources = sorted((INSTALLER_DIR / 'src').rglob('*.java'))
     if not sources:
@@ -106,7 +103,7 @@ def compile_sources(target, version, folder, module_name, inject_dir=None, previ
     classes = Path(folder) / ('installer-compile-' + uuid.uuid4().hex[:12])
     classes.mkdir(parents=True)
     config = classes / 'InstallerConfig.java'
-    config.write_text(_config_source(target, version, module_name, inject_dir, preview), encoding='utf-8')
+    config.write_text(_config_source(target, version, module_name, inject_dir), encoding='utf-8')
     build.run('javac', '-encoding', 'UTF-8', '-source', '8', '-target', '8',
               '-classpath', build.ANDROID, '-d', classes, config, *sources)
     for name in EXPECTED_CLASSES:
@@ -162,7 +159,7 @@ def build_installer(module_zip, target, version, folder, inject_dir=None, inject
             out.write(path, path.relative_to(classes).as_posix())
     dex_dir = folder / 'installer-dex'
     dex_dir.mkdir(exist_ok=True)
-    build.run_d8('--min-api', '28', '--lib', build.ANDROID, '--output', dex_dir, jar)
+    build.run(build.TOOLS / 'd8.bat', '--min-api', '28', '--lib', build.ANDROID, '--output', dex_dir, jar)
 
     manifest_path = folder / 'installer-manifest' / 'AndroidManifest.xml'
     manifest_path.parent.mkdir(exist_ok=True)
@@ -180,16 +177,6 @@ def build_installer(module_zip, target, version, folder, inject_dir=None, inject
             for name in NOZYGISK_ASSETS:
                 out.write(Path(inject_binaries[name]), 'assets/' + inject_dir + '/' + name,
                           compress_type=zipfile.ZIP_STORED)
-        # Bundled UI fonts (Google Roboto) staged at BOTH asset roots. preview_installer.py only
-        # writes assets/pgrazor/fonts/ (the path Theme.primeFonts uses in-game), so a shipped-only
-        # assets/fonts/ meant the preview could never reproduce an installer font failure -- the
-        # preview built green, then crashed in onCreate on the very asset it was meant to check.
-        # Writing both keeps the two APKs byte-identical in what the Java can resolve.
-        fonts_dir = INSTALLER_DIR / 'assets' / 'fonts'
-        if fonts_dir.is_dir():
-            for font in sorted(fonts_dir.glob('*.ttf')):
-                for root in ('assets/fonts/', 'assets/pgrazor/fonts/'):
-                    out.write(font, root + font.name, compress_type=zipfile.ZIP_DEFLATED)
 
     aligned = folder / 'installer-aligned.apk'
     build.run(build.TOOLS / 'zipalign.exe', '-f', '4', unsigned, aligned)
@@ -199,8 +186,8 @@ def build_installer(module_zip, target, version, folder, inject_dir=None, inject
         apk = folder / ('PGRazor-NoZygisk-' + version + '.apk')
     else:
         apk = folder / ('PGRazor-Root-' + version + '.apk')
-    build.run_apksigner('sign', *build.signing_args(), '--out', apk, aligned)
-    build.run_apksigner('verify', apk)
+    build.run(build.TOOLS / 'apksigner.bat', 'sign', *build.signing_args(), '--out', apk, aligned)
+    build.run(build.TOOLS / 'apksigner.bat', 'verify', apk)
     print('Installer APK:', apk, flush=True)
     return apk
 
@@ -231,16 +218,13 @@ def package_nozygisk(source, download=False):
     return report, folder
 
 
-def package_hybrid(source, download=False):
-    """Builds the PGRazor-Hybrid APK: injection console by default, Zygisk module as fallback.
+def build_hybrid(report, folder):
+    """Bundles an existing rooted-package report into the hybrid APK and returns its path.
 
-    Runs the normal rooted packaging (module zip for both ABIs, mod DEX, payload.zip) and bundles
-    everything into ONE app: the ptrace injector (assets/pgrazor-inject) is the primary path and
-    the Zygisk module zip rides along as an asset the fallback section can install. One APK to
-    install, one version to track; injection first, module on demand.
+    The ptrace injector (assets/pgrazor-inject) is the primary path and the Zygisk module zip
+    rides along as an asset the fallback section can install. rooted.py --output calls this so the
+    release ships the same hybrid APK this module builds by default.
     """
-    import rooted
-    report, folder = rooted.package(source, download=download, installer=False)
     with zipfile.ZipFile(report['module']) as archive:
         dex = folder / 'hybrid-classes.dex'
         payload = folder / 'hybrid-payload.zip'
@@ -248,11 +232,23 @@ def package_hybrid(source, download=False):
         payload.write_bytes(archive.read('pgrazor/payload.zip'))
     import inject_build
     binaries = inject_build.build(abis=('arm64-v8a',))['arm64-v8a']
-    apk = build_installer(Path(report['module']), report['target'], report['version'], folder,
-                          inject_dir='pgrazor-inject',
-                          inject_binaries={'classes.dex': dex, 'payload.zip': payload,
-                                           'pgrazor-inject': binaries['inject'],
-                                           'libpgrazor-bootstrap.so': binaries['bootstrap']})
+    return build_installer(Path(report['module']), report['target'], report['version'], folder,
+                           inject_dir='pgrazor-inject',
+                           inject_binaries={'classes.dex': dex, 'payload.zip': payload,
+                                            'pgrazor-inject': binaries['inject'],
+                                            'libpgrazor-bootstrap.so': binaries['bootstrap']})
+
+
+def package_hybrid(source, download=False):
+    """Builds the PGRazor-Hybrid APK: injection console by default, Zygisk module as fallback.
+
+    Runs the normal rooted packaging (module zip for both ABIs, mod DEX, payload.zip) and bundles
+    everything into ONE app via build_hybrid(). One APK to install, one version to track;
+    injection first, module on demand.
+    """
+    import rooted
+    report, folder = rooted.package(source, download=download, installer=False)
+    apk = build_hybrid(report, folder)
     report.update(hybrid_apk=str(apk), hybrid_apk_sha256=runtime_assets.sha256(apk))
     print('Hybrid APK:', apk, flush=True)
     return report, folder

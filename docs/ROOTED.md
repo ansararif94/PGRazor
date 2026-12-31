@@ -4,7 +4,7 @@ PGRazor Root is a separate installer (`dev.pgrazor.root`) for the official, Nian
 
 ## Ptraced injection (no Zygisk, no reboot)
 
-The installer can also load PGRazor into the running game by ptrace, which needs no Zygisk provider and no reboot. Tap **Start** to inject into the game process you choose, or enable **Auto Injection** to let the installer re-inject automatically after the game (re)starts. Injection is per game launch: after a reboot or a force-stop without Auto Injection, tap Start again. The Zygisk module below remains the fall-back for setups where ptrace injection is unavailable.
+The installer can also load PGRazor into the running game by ptrace, which needs no Zygisk provider and no reboot. Tap **Start** to inject into the running game, or enable **Auto Injection** to let the installer re-inject automatically after the game (re)starts. Injection is per game launch: after a reboot or a force-stop without Auto Injection, tap Start again. The Zygisk module below remains the fall-back for setups where ptrace injection is unavailable.
 
 Rooted and non-rooted builds are maintained together on main and produced by the same release workflow. Rooted support remains experimental: native hook installation can still fail on some Samsung devices. Installing the module does not modify the game's APK or its signing certificate.
 

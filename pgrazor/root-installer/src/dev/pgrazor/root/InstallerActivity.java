@@ -149,7 +149,7 @@ public final class InstallerActivity extends Activity {
             }
 
             // Self-heal: if the toggle is on but Android killed the watchdog, bring it back.
-            if (!InstallerConfig.PREVIEW && AutoInjectService.isEnabled(this)) AutoInjectService.start(this);
+            if (AutoInjectService.isEnabled(this)) AutoInjectService.start(this);
             refreshAutoButton();
         } else if (moduleMode) {
             // Module-only build: no injection, so the Zygisk controls sit directly on screen.
@@ -268,7 +268,6 @@ public final class InstallerActivity extends Activity {
         setBusy(true);
         statusView.setText("Checking device\u2026");
         log(injectMode ? "Checking root and game status\u2026" : "Checking root, Zygisk, module and game status\u2026");
-        if (InstallerConfig.PREVIEW) { previewDetect(); return; }
         new Thread(() -> {
             RootStatus detected = RootStatus.detect(this);
             handler.post(() -> {
@@ -280,7 +279,7 @@ public final class InstallerActivity extends Activity {
                 pendingLogged = detected.rebootNeeded;
                 if (injectMode) {
                     if (!detected.rooted) log("No root access. Grant root to this app in your root manager, then Re-check.");
-                    else if (detected.gameViaRoot) log("Android hides the game from this app (OEM package-visibility quirk); found it via root. Inject works the same. " + detected.gameDetectNote);
+                    else if (detected.gameViaRoot) log("Game hidden by Android; found via root." + detected.gameDetectNote);
                     else if (!detected.gameInstalled) log("Pok\u00e9mon GO is not installed. Install it, then Start."
                             + (detected.gameDetectNote.isEmpty() ? "" : "\n" + detected.gameDetectNote));
                     else if (!detected.gameCertTrusted) log("The installed Pok\u00e9mon GO is not Niantic-signed. Use the official app.");
@@ -308,36 +307,18 @@ public final class InstallerActivity extends Activity {
                             log("Zygisk is required. PGRazor will not load until Zygisk is active: " + detected.zygiskLabel);
                         }
                         if (detected.gameInstalled && !detected.gameViaRoot && !detected.gameCertTrusted) {
-                            log("The installed Pok\u00e9mon GO is not Niantic-signed. Use the official app; PGRazor stays off otherwise.");
+                            log("Not the official Niantic-signed app.");
                         } else if (detected.gameInstalled && !detected.gameViaRoot && !detected.gameVersionMatch) {
                             log("Installed game is not " + InstallerConfig.GAME_VERSION_NAME
                                 + ". The module installs, but PGRazor stays off until the versions match.");
                         } else if (!detected.gameInstalled) {
-                            log("Pok\u00e9mon GO is not installed. The module installs, but there is nothing for it to load into yet.");
+                            log("Pok\u00e9mon GO is not installed.");
                         }
                     }
                 }
                 setBusy(false);
             });
         }, "pgrazor-root-detect").start();
-    }
-
-    /**
-     * Preview builds only: fill the status with the demo snapshot (RootStatus.preview) and
-     * seed the log, instead of probing the device.
-     */
-    private void previewDetect() {
-        RootStatus demo = RootStatus.preview();
-        status = demo;
-        statusView.setText(formatStatus(demo));
-        if (toggleButton != null) toggleButton.setText(moduleLabel(demo));
-        if (rebootButton != null) rebootButton.setText(demo.rebootNeeded ? "Reboot to activate" : "Reboot");
-        log("Preview build " + InstallerConfig.PGRAZOR_VERSION
-            + " \u00b7 UI sandbox: Start, Install module, on/off, reboot and the auto-inject"
-            + " watchdog are stubbed \u2014 nothing on the device is touched.");
-        log("Ready to inject: root granted, game detected");
-        refreshAutoButton();
-        setBusy(false);
     }
 
     /** Honest, colour-coded status lines, exactly like the original installer (coloured values). */
@@ -385,14 +366,6 @@ public final class InstallerActivity extends Activity {
 
     /** Toggle the watchdog that injects whenever the game starts. */
     private void toggleAutoInject() {
-        if (InstallerConfig.PREVIEW) {
-            boolean next = !AutoInjectService.isEnabled(this);
-            AutoInjectService.setEnabled(this, next);
-            refreshAutoButton();
-            log(next ? "Auto inject ON (preview: the watchdog is not started here)"
-                     : "Auto inject OFF (preview)");
-            return;
-        }
         boolean next = !AutoInjectService.isEnabled(this);
         AutoInjectService.setEnabled(this, next);
         if (next) AutoInjectService.start(this);
@@ -423,10 +396,6 @@ public final class InstallerActivity extends Activity {
 
     /** The primary action: confirm, then the whole injection flow on a worker thread. */
     private void confirmInject() {
-        if (InstallerConfig.PREVIEW) {
-            log("Preview: Start tapped \u2014 ptrace injection is stubbed in this build.");
-            return;
-        }
         String blocked = injectBlockedReason();
         if (blocked != null) { log(blocked); return; }
         new AlertDialog.Builder(this)
@@ -469,16 +438,12 @@ public final class InstallerActivity extends Activity {
     private String injectBlockedReason() {
         if (busy) return "Already working on something else.";
         if (status == null) return "Still checking the device. Wait for the status line, then try again.";
-        if (!status.rooted) return "No root access for this app. Open your root manager, add PGRazor (dev.pgrazor.root) to its superuser list, then tap Re-check.";
+        if (!status.rooted) return "No root access. Grant it in your root manager, then Re-check.";
         if (!status.gameInstalled) return "Pok\u00e9mon GO is not installed.";
         return null;
     }
 
     private void confirmInstall() {
-        if (InstallerConfig.PREVIEW) {
-            log("Preview: Install module tapped \u2014 the Zygisk install is stubbed in this build.");
-            return;
-        }
         if (busy || status == null || !status.canInstall()) return;
         new AlertDialog.Builder(this)
             .setTitle("Install PGRazor Root module?")
@@ -518,7 +483,7 @@ public final class InstallerActivity extends Activity {
                 } else if (outcome.ok()) {
                     log("Module installed. Tap Reboot to activate it.");
                 } else if (outcome.timedOut) {
-                    log("Install result is unknown. The root manager may still be working; check it before attempting another install.");
+                    log("Install result unknown. Check your root manager.");
                 } else if (!outcome.started) {
                     log("Install could not run: " + outcome.output);
                 } else {
@@ -531,10 +496,6 @@ public final class InstallerActivity extends Activity {
     }
 
     private void confirmToggle() {
-        if (InstallerConfig.PREVIEW) {
-            log("Preview: module on/off tapped \u2014 the live toggle is stubbed in this build.");
-            return;
-        }
         if (busy || status == null || !status.canToggle()) return;
         final boolean on = status.injectionOff;
         new AlertDialog.Builder(this)
