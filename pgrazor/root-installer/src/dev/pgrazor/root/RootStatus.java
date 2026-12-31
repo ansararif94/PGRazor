@@ -23,6 +23,8 @@ final class RootStatus {
     enum Manager { NONE, MAGISK, KERNELSU, APATCH }
 
     /** One read-only probe. Nested double quotes inside $(...) open a fresh shell quoting context. */
+    // The generic zygisk/-directory scan skips "pgrazor": PGRazor's own module ships that
+    // directory too, and counting it would report the module itself as a Zygisk provider.
     private static final String PROBE = String.join("\n",
         "S=/data/adb/modules",
         "echo \"ROOT=$(id -u 2>/dev/null)\"",
@@ -35,7 +37,7 @@ final class RootStatus {
         "echo \"ZYGISK=$(magisk --sqlite \"select value from settings where key='zygisk'\" 2>/dev/null)\"",
         "for z in zygisksu rezygisk; do if [ -d \"$S/$z\" ]; then if [ -f \"$S/$z/disable\" ] || [ -f \"$S/$z/remove\" ]; then echo ZYGDISABLED=$z; else echo ZYGMOD=$z; fi; fi; done",
         "if [ -d /data/adb/krizygisk ] && grep -rqs 'active=1' /data/adb/krizygisk 2>/dev/null && [ ! -f \"$S/krizygisk/disable\" ] && [ ! -f \"$S/krizygisk/remove\" ]; then echo ZYGP=krizygisk; fi",
-        "for m in $S/*/; do n=$(basename \"$m\"); if [ -d \"$m/zygisk\" ] && [ ! -f \"$m/disable\" ] && [ ! -f \"$m/remove\" ]; then echo ZYGENV=$n; fi; done",
+        "for m in $S/*/; do n=$(basename \"$m\"); if [ \"$n\" != pgrazor ] && [ -d \"$m/zygisk\" ] && [ ! -f \"$m/disable\" ] && [ ! -f \"$m/remove\" ]; then echo ZYGENV=$n; fi; done",
         RootModuleState.PROBE);
 
     boolean rooted;
