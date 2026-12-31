@@ -72,7 +72,9 @@ file(WRITE "${helper_path}" "${helper_text}")
 # stacking. A genuinely unresolved symbol must no longer abort lsplant::Init:
 # Class::Init's single-symbol check has no fallback on Android 17. The
 # replacements are only reachable through stubs that were never written, so
-# degrading these registrations to a warning cannot produce null calls.
+# degrading these registrations to a warning cannot produce null calls. Both
+# degradations stay on the ptrace path (pgrazor.external, defined in
+# java_hooks.cpp): the Zygisk path keeps the original strict "return false".
 set(class_path "${lsplant_local}/art/mirror/class.cxx")
 file(READ "${class_path}" class_text)
 set(class_old [=[            if (!handler(SetClassStatus_, TrivialSetStatus_)) {
@@ -83,6 +85,8 @@ if(class_index EQUAL -1)
   message(FATAL_ERROR "Pinned LSPlant Class::Init check changed; review local correction")
 endif()
 string(REPLACE "${class_old}" [=[            if (!handler(SetClassStatus_, TrivialSetStatus_)) {
+                extern "C" bool pgrazor_external_path() noexcept;
+                if (!pgrazor_external_path()) return false;
                 LOGW("SetClassStatus unavailable; class-method backup tracking disabled");
             }]=] class_text "${class_text}")
 file(WRITE "${class_path}" "${class_text}")
@@ -100,6 +104,8 @@ endif()
 string(REPLACE "${linker_old}" [=[        if (!register_native_hooked ||
             !handler(UnregisterNativeClassLinker_, UnregisterNative_,
                      UnregisterNativeThread_)) {
+            extern "C" bool pgrazor_external_path() noexcept;
+            if (!pgrazor_external_path()) return false;
             LOGW("native-method registration tracking unavailable; propagation degraded");
         }]=] linker_text "${linker_text}")
 file(WRITE "${linker_path}" "${linker_text}")

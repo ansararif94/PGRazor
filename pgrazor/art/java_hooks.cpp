@@ -11,6 +11,11 @@
 #include "art_symbols.h"
 namespace {
 bool initialized=false;
+// Set from the "pgrazor.external" system property in JNI_OnLoad: the ptrace
+// injector sets it before loading this library, the Zygisk path never does.
+// The relaxed hook handling below applies to that path only, so Zygisk users
+// keep the original strict behaviour (a declined hook aborts lsplant::Init).
+bool externalPath=false;
 PgrArtSymbols symbols;
 std::mutex hooks;
 // Dobby decodes and backs up the target's first instructions before its own RWX
@@ -33,15 +38,17 @@ void make_hook_target_readable(void *target){
 // memfd:app-code-cache. Their entries are 12 bytes and their saved back-jump
 // assumes the original code still starts at +12; ours is 16 bytes, so stacking
 // on top corrupts their slot and the game SIGILLs at entry+12 (their routing
-// tail-branches into the high half of our LDR/BR literal). Confirmed live on
-// 0.3.37e: the stack ran ours -> memfd trampoline -> RegisterNative+12 with the
+// tail-branches into the high half of our LDR/BR literal). Confirmed on device:
+// the stack ran ours -> memfd trampoline -> RegisterNative+12 with the
 // faulting word 0x00000078 = high half of our stub literal. Their memfd target
 // is far outside LDR-literal reach, so their entry is the classic 12-byte
 // absolute trampoline ADRP + (ADD|LDR) + BR; older builds only matched the
 // 8-byte 32-bit LDR-literal + BR shape and missed it. Call this after
 // make_hook_target_readable(). On a decline we return the target itself as
 // lsplant's "original" backup, so calls route through the untouched foreign
-// trampoline and the original engine keeps working. Returning nullptr instead
+// trampoline and the original engine keeps working. The pass-through applies
+// on the ptrace path only (pgrazor.external, set by RootedEntry): there the
+// game's own hooks are already in place when we load. Returning nullptr instead
 // aborts lsplant::Init: Android 17's libart has no SetStatus(Status,Thread*)
 // fallback symbol, so a declined Class::SetStatus hook would make mirror::
 // Class::Init fail with "ART hooks unavailable" even though every hook stays
@@ -135,12 +142,33 @@ extern "C" __attribute__((visibility("hidden"))) void pgrazor_art_publication_en
  gc_dtor(publication_scope.gc);
  publication_scope.active = false;
 }
+// Read by the patched LSPlant class.cxx / class_linker.cxx (same shared object)
+// to keep their degraded registrations on the ptrace path only.
+extern "C" bool pgrazor_external_path() noexcept { return externalPath; }
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm,void *){
  JNIEnv *env=nullptr;if(vm->GetEnv(reinterpret_cast<void **>(&env),JNI_VERSION_1_6)!=JNI_OK)return JNI_ERR;
  try{
+  // The Java-side ptrace entry point publishes pgrazor.external before loading
+  // this library; System.getProperty is the only channel that sees System.setProperty.
+  {
+   jclass system=env->FindClass("java/lang/System");
+   if(system){
+    jmethodID getProp=env->GetStaticMethodID(system,"getProperty","(Ljava/lang/String;)Ljava/lang/String;");
+    if(getProp){
+     jstring key=env->NewStringUTF("pgrazor.external");
+     if(key){
+      jobject value=env->CallStaticObjectMethod(system,getProp,key);
+      if(env->ExceptionCheck())env->ExceptionClear();
+      if(value){externalPath=env->GetStringLength(reinterpret_cast<jstring>(value))>0;env->DeleteLocalRef(value);}
+      env->DeleteLocalRef(key);
+     }
+    }
+    env->DeleteLocalRef(system);
+   }
+  }
   if(symbols.load() && load_publication_scopes()){
    lsplant::InitInfo info;
-   info.inline_hooker=[](void *target,void *hooker)->void *{make_hook_target_readable(target);if(foreign_inline_tramp(target)){const auto *w=reinterpret_cast<const uint32_t*>(target);__android_log_print(ANDROID_LOG_WARN,"pgrazor-art","pass-through at %p: foreign tramp %08x %08x %08x; routing calls via raw entry",target,w[0],w[1],w[2]);return target;}void *original=nullptr;const int rc=DobbyHook(target,hooker,&original);if(rc!=0)__android_log_print(ANDROID_LOG_WARN,"pgrazor-art","DobbyHook(%p) failed rc=%d",target,rc);else __android_log_print(ANDROID_LOG_INFO,"pgrazor-art","hooked %p -> %p",target,original);return rc==0?original:nullptr;};
+   info.inline_hooker=[](void *target,void *hooker)->void *{make_hook_target_readable(target);if(externalPath&&foreign_inline_tramp(target)){const auto *w=reinterpret_cast<const uint32_t*>(target);__android_log_print(ANDROID_LOG_WARN,"pgrazor-art","pass-through at %p: foreign tramp %08x %08x %08x; routing calls via raw entry",target,w[0],w[1],w[2]);return target;}void *original=nullptr;const int rc=DobbyHook(target,hooker,&original);if(rc!=0)__android_log_print(ANDROID_LOG_WARN,"pgrazor-art","DobbyHook(%p) failed rc=%d",target,rc);else __android_log_print(ANDROID_LOG_INFO,"pgrazor-art","hooked %p -> %p",target,original);return rc==0?original:nullptr;};
    info.inline_unhooker=[](void *target){return DobbyDestroy(target)==0;};
    info.art_symbol_resolver=[](std::string_view name){return symbols.find(name);};
    info.art_symbol_prefix_resolver=[](std::string_view prefix){return symbols.find(prefix,true);};
