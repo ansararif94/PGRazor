@@ -206,11 +206,20 @@ final class Injector {
             .apply();
     }
 
+    // The injector runs as root, so the binary must live somewhere shell users cannot swap:
+    // prefer a root-owned /data/adb/pgrazor directory (present on Magisk, KernelSU and APatch)
+    // and fall back to /data/local/tmp for root managers where /data/adb is not visible.
+    // The prefix re-checks which copy exists at run time, mirroring stageAssets().
+    private static final String INJECT_BIN_DIR = "/data/adb/pgrazor";
+    private static final String INJECT_BIN_PREFIX =
+        "if [ -x " + INJECT_BIN_DIR + "/pgrazor-inject ]; then B=" + INJECT_BIN_DIR
+            + "; else B=/data/local/tmp; fi && $B";
+
     private static String injectCommand(String pid, String ticks, String library, String payload,
             String dex, String dataDir, String game, String route, String trace) {
         // --package lets the injector relocate to the game's current main process if this pid
         // exits or restarts while the engine is still loading (e.g. an update mid-launch).
-        return "/data/local/tmp/pgrazor-inject --pid " + pid + " --start " + ticks
+        return INJECT_BIN_PREFIX + "/pgrazor-inject --pid " + pid + " --start " + ticks
             + " --library " + library + " --entry pgrazor_inject_bootstrap"
             + " --payload " + payload + " --dex " + dex + " --data " + dataDir
             + " --package " + game
@@ -255,8 +264,13 @@ final class Injector {
             + " && chown " + gameUid + ":" + gameUid + " " + cache + "/*"
             + " && chmod 400 " + cache + "/*"
             + " && chcon u:object_r:app_data_file:s0 " + cache + "/* 2>/dev/null; true"
-            + " && cp " + src + "/pgrazor-inject /data/local/tmp/pgrazor-inject"
-            + " && chmod 700 /data/local/tmp/pgrazor-inject"
+            // Stage the injector where shell cannot replace it; /data/adb first, tmp as fallback.
+            + " && { mkdir -p " + INJECT_BIN_DIR + " 2>/dev/null"
+            + " && cp " + src + "/pgrazor-inject " + INJECT_BIN_DIR + "/pgrazor-inject"
+            + " && chown 0:0 " + INJECT_BIN_DIR + "/pgrazor-inject"
+            + " && chmod 700 " + INJECT_BIN_DIR + "/pgrazor-inject; }"
+            + " || { cp " + src + "/pgrazor-inject /data/local/tmp/pgrazor-inject"
+            + " && chmod 700 /data/local/tmp/pgrazor-inject; }"
             + " && ls -la " + cache;
         return RootShell.run(script, 60_000L);
     }

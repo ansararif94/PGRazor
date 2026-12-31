@@ -93,7 +93,7 @@ static void blog(const char *fmt, ...) {
         "/data/local/tmp/pgrazor-bootstrap.log",
     };
     for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
-        int fd = open(paths[i], O_WRONLY | O_CREAT | O_APPEND, 0666);
+        int fd = open(paths[i], O_WRONLY | O_CREAT | O_APPEND, 0600);
         if (fd >= 0) {
             ssize_t written = write(fd, line, (size_t)len);
             (void)written;
